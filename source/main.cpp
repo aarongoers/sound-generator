@@ -713,7 +713,21 @@ static void updateKeys() {
     keysHeld = now;
     InvalidateRect(hwnd, nullptr, FALSE);
 }
+// Circular keys: twelve equal slots around the rim, clockwise from C at the top. The
+// naturals widen toward the middle, the sharps stop short, and the center is the high C.
+static bool ring12 = false;
+static PointF ringMid;
+static float ringR = 0;                               // outer radius
+static const float RIM = 0.62f, HUB = 0.30f;          // where sharps stop, and the center pad, as parts of it
+static const int NATURAL[] = {0, 2, 4, 5, 7, 9, 11};
 static int keyAt(float x, float y) {
+    if (ring12) {
+        const float dx = x - ringMid.X, dy = y - ringMid.Y, d = sqrtf(dx * dx + dy * dy);
+        if (!pianoOpen || d > ringR) return -1;
+        if (d < HUB * ringR) return 12;
+        const double turn = fmod(atan2(dx, -dy) / TAU + 1, 1.0);     // 0..1 clockwise from the top
+        return d > RIM * ringR ? min(11, (int)(turn * 12)) : NATURAL[min(6, (int)(turn * 7))];
+    }
     for (int black = 1; black >= 0; black--)          // black keys lie on top
         for (int k = 0; k < KEYS; k++)
             if (isBlack(k) == !!black && keyRect[k].Contains(x, y)) return k;
@@ -723,7 +737,7 @@ static int keyAt(float x, float y) {
 // ---------- layout (in 96-dpi units) ----------
 enum Id { NONE, B_DRAW, B_NUDGE, B_SMOOTH, B_SHARPEN, B_ERASE, B_MIRROR, B_UNDO, B_REDO, B_DELETE,
           B_OPEN, B_SAVE, B_SAVEAS, B_SINE, B_TRI, B_SQUARE, B_SAW, B_REVERSE, B_LESS, B_FIT, B_MORE, B_THEME, B_PLAY, B_STOP, B_PIANO, B_OCTUP, B_OCTDOWN,
-          B_HORN, B_STRUCK, B_SUSDOWN, B_SUSUP,
+          B_HORN, B_STRUCK, B_SUSDOWN, B_SUSUP, B_RING,
           B_VRESET, B_PRESET, B_DOWN, B_UP, B_LAYERS, B_ADDLAYER, B_REMOVELAYER, S_VOLUME, S_PITCH, ID_COUNT, PAPER, PIANO, SCROLLER, LAYERBOX,
           LAYER0 = 200 };
 // Controls inside the layer list are numbered LAYER0 + PARTS * layer + part.
@@ -733,7 +747,7 @@ static int layerOf(int id) { return (id - LAYER0) / PARTS; }
 static int partOf(int id) { return (id - LAYER0) % PARTS; }
 static RectF R[ID_COUNT];
 static const wchar_t* LABEL[ID_COUNT] = {L"", L"Draw", L"Nudge", L"Smooth", L"Sharpen", L"Erase", L"Mirror", L"Undo", L"Redo", L"Delete wave",
-    L"Open", L"Save", L"Save as", L"Sine", L"Triangle", L"Square", L"Sawtooth", L"Reverse", L"", L"Fit", L"", L"Dark mode", L"Play", L"Stop", L"Keyboard", L"", L"", L"Horn", L"Piano", L"", L"", L"Reset", L"Reset", L"", L"", L"Layers", L"Add layer", L"Remove", L"Volume", L"Pitch"};
+    L"Open", L"Save", L"Save as", L"Sine", L"Triangle", L"Square", L"Sawtooth", L"Reverse", L"", L"Fit", L"", L"Dark mode", L"Play", L"Stop", L"Keyboard", L"", L"", L"Horn", L"Piano", L"", L"", L"Layout", L"Reset", L"Reset", L"", L"", L"Layers", L"Add layer", L"Remove", L"Volume", L"Pitch"};
 static RectF paper, cycle;
 static float scale = 1, W, H;
 static int hot, pressed, focusId;
@@ -741,7 +755,11 @@ static bool showFocus;
 static float pressX, pressY;
 static float mouseX = -1, mouseY = -1;
 
-static const float PIANO_H = 188;
+static const float PIANO_H = 188, RING_H = 300, ABOVE_MIN = 440;
+static float pianoHeight() {                          // the circle takes more room when there is some
+    return !pianoOpen ? 0 : ring12 ? std::clamp(H - ABOVE_MIN, PIANO_H, RING_H) : PIANO_H;
+}
+static float ruleY;
 static RectF octaveLabel, sustainLabel, soundBox, octaveBox;
 static const float LAYERS_W = 206, PANEL_W = LAYERS_W + 32, ROW_H = 68, ROW_STEP = 74;
 static bool layersOpen = false;
@@ -767,7 +785,7 @@ static void reveal(int k) {
 static void layout() {
     RECT c; GetClientRect(hwnd, &c);
     W = c.right / scale; H = c.bottom / scale;
-    const float bottom = H - (pianoOpen ? PIANO_H : 0);   // the piano opens below this
+    const float bottom = H - pianoHeight();   // the piano opens below this
     const float m = 20;
     float x = m;
     for (int i = B_DRAW; i <= B_ERASE; i++) { R[i] = RectF(x, 16, 75, 36); x += 75; }
@@ -804,25 +822,30 @@ static void layout() {
     R[B_STOP] = RectF(m + 120, by, 96, 52);
     R[B_PIANO] = RectF(m + 224, by, 120, 52);
     R[B_OCTUP] = R[B_OCTDOWN] = octaveLabel = RectF();
-    R[B_HORN] = R[B_STRUCK] = R[B_SUSDOWN] = R[B_SUSUP] = RectF();
+    R[B_HORN] = R[B_STRUCK] = R[B_SUSDOWN] = R[B_SUSUP] = R[B_RING] = RectF();
     for (RectF& k : keyRect) k = RectF();
     if (pianoOpen) {
-        const float top = bottom + 18, kh = 150;
-        const float leftW = 176, rightW = 76, space = 16;
+        const float leftW = 176, rightW = 76, space = 16, kh = 150, tall = pianoHeight() - 38;
         const float kw = min(120.f, (W - 2 * m - leftW - rightW - 2 * space) / 8);
-        const float side = (W - 8 * kw - leftW - rightW - 2 * space) / 2, left = side + leftW + space;
+        const float keysW = ring12 ? tall + 16 : 8 * kw;
+        const float side = (W - keysW - leftW - rightW - 2 * space) / 2, left = side + leftW + space;
+        const float keysTop = bottom + 18, top = keysTop + (tall - kh) / 2;
+        ruleY = bottom - 2;
+        ringR = tall / 2;
+        ringMid = PointF(left + keysW / 2, keysTop + ringR);
         int white = 0;
-        for (int k = 0; k < KEYS; k++) {
+        for (int k = 0; k < KEYS && !ring12; k++) {
             if (isBlack(k)) keyRect[k] = RectF(left + white * kw - kw * 0.3f, top, kw * 0.6f, kh * 0.6f);
             else keyRect[k] = RectF(left + white++ * kw, top, kw, kh);
         }
         soundBox = RectF(side, top, leftW, kh);
-        R[B_HORN] = RectF(side + 10, top + 10, 72, 40);
-        R[B_STRUCK] = RectF(side + 10, top + 100, 72, 40);
-        R[B_SUSDOWN] = RectF(side + 90, top + 100, 36, 40);
-        R[B_SUSUP] = RectF(side + 130, top + 100, 36, 40);
-        sustainLabel = RectF(side + 84, top + 53, 88, 44);
-        octaveBox = RectF(left + 8 * kw + space, top, rightW, kh);
+        R[B_RING] = RectF(side + 90, top + 98, 76, 44);
+        R[B_HORN] = RectF(side + 10, top + 100, 72, 40);
+        R[B_STRUCK] = RectF(side + 10, top + 10, 72, 40);
+        R[B_SUSDOWN] = RectF(side + 90, top + 10, 36, 40);
+        R[B_SUSUP] = RectF(side + 130, top + 10, 36, 40);
+        sustainLabel = RectF(side + 84, top + 50, 88, 44);
+        octaveBox = RectF(left + keysW + space, top, rightW, kh);
         R[B_OCTUP] = RectF(octaveBox.X + 16, top + 10, 44, 40);
         octaveLabel = RectF(octaveBox.X, top + 53, rightW, 44);
         R[B_OCTDOWN] = RectF(octaveBox.X + 16, top + 100, 44, 40);
@@ -852,7 +875,7 @@ static bool enabled(int id) {
         case B_DELETE: return picked && !blank();
         case B_PLAY: return !playing;
         case B_STOP: return playing;
-        case B_HORN: case B_STRUCK: return pianoOpen;
+        case B_HORN: case B_STRUCK: case B_RING: return pianoOpen;
         case B_SUSUP: return pianoOpen && struck && sustain < SUSTAINS - 1;
         case B_SUSDOWN: return pianoOpen && struck && sustain > 0;
         case B_OCTUP: return pianoOpen && octave < 8;
@@ -910,8 +933,10 @@ static void applyTheme() {
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 static const wchar_t* SETTINGS = L"Software\\WaveSketch";
-static void loadTheme() {
+static void loadSettings() {
     DWORD v = 0, size = sizeof v;
+    ring12 = RegGetValueW(HKEY_CURRENT_USER, SETTINGS, L"CircularKeys", RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS && v;
+    v = 0; size = sizeof v;
     dark = RegGetValueW(HKEY_CURRENT_USER, SETTINGS, L"DarkMode", RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS && v;
     applyTheme();
 }
@@ -988,8 +1013,11 @@ static void button(Graphics& g, int id) {
 }
 static void toggleSwitch(Graphics& g, int id, bool on) {
     const RectF r = R[id];
-    text(g, LABEL[id], RectF(r.X, r.Y, r.Width - 46, r.Height), id == B_MIRROR ? T.text : T.muted, id == B_MIRROR ? 14.f : 13.f, StringAlignmentFar);
-    const RectF s(r.GetRight() - 40, r.Y + 4, 40, 22);
+    if (r.Width <= 0) return;
+    const bool stacked = id == B_RING;                // label above the switch instead of beside it
+    if (stacked) text(g, LABEL[id], RectF(r.X, r.Y, r.Width, 18), T.muted, 13);
+    else text(g, LABEL[id], RectF(r.X, r.Y, r.Width - 46, r.Height), id == B_MIRROR ? T.text : T.muted, id == B_MIRROR ? 14.f : 13.f, StringAlignmentFar);
+    const RectF s(stacked ? r.X + r.Width / 2 - 20 : r.GetRight() - 40, stacked ? r.Y + 21 : r.Y + 4, 40, 22);
     GraphicsPath p; roundPath(p, s, 21.9f);
     SolidBrush track(on ? T.ink : hot == id ? T.hover : T.surface), knob(on ? T.onInk : T.muted);
     Pen edge(on ? T.ink : T.muted, 1.5f);
@@ -1159,12 +1187,27 @@ static void drawLayers(Graphics& g) {
     }
     g.Restore(st);
 }
+static void ringKeyPath(GraphicsPath& p, int k) {
+    auto box = [](float part) { const float q = ringR * part; return RectF(ringMid.X - q, ringMid.Y - q, 2 * q, 2 * q); };
+    if (k == 12) { p.AddEllipse(box(HUB)); return; }
+    const float a = k * 30.f - 90, b = a + 30;        // this key's slot on the rim, in GDI+ angles
+    p.AddArc(box(1), a, 30);
+    if (isBlack(k)) p.AddArc(box(RIM), b, -30);
+    else {
+        const int n = (int)(std::find(NATURAL, NATURAL + 7, k) - NATURAL);
+        const float in0 = n * 360 / 7.f - 90, in1 = (n + 1) * 360 / 7.f - 90;
+        // Next to a sharp the edge steps around it; between two naturals it runs straight.
+        if (k != 4 && k != 11) p.AddArc(box(RIM), b, in1 - b);
+        p.AddArc(box(HUB), in1, in0 - in1);
+        if (k != 0 && k != 5) p.AddArc(box(RIM), in0, a - in0);
+    }
+    p.CloseFigure();
+}
 static void drawPiano(Graphics& g) {
     if (!pianoOpen) return;
     const unsigned held = keysHeld;
     Pen rule(T.edge, 1);
-    const float ry = soundBox.Y - 20;
-    g.DrawLine(&rule, 20.f, ry, W - 20, ry);
+    g.DrawLine(&rule, 20.f, ruleY, W - 20, ruleY);
     for (const RectF& b : {soundBox, octaveBox}) {
         GraphicsPath p; roundPath(p, b, 12);
         g.DrawPath(&rule, &p);
@@ -1173,22 +1216,32 @@ static void drawPiano(Graphics& g) {
         for (int k = 0; k < KEYS; k++) {
             if (isBlack(k) != !!black) continue;
             const bool down = held >> k & 1;
-            const RectF r = keyRect[k];
+            RectF r = keyRect[k];
             const Color fill = black ? (down ? Color(255, 4, 6, 10) : dark ? Color(255, 46, 58, 66) : Color(255, 52, 64, 84))
                                      : (down ? Color(255, 150, 166, 162) : dark ? Color(255, 214, 223, 220) : Color(255, 255, 255, 255));
             const Color name = black ? Color(255, 245, 248, 247) : Color(255, 27, 36, 54);
             const Color ghost = black ? Color(165, 245, 248, 247) : Color(down ? 190 : 135, 27, 36, 54);
-            GraphicsPath p;                           // rounded at the bottom only
-            const float d = 12;
-            p.AddLine(r.X, r.Y, r.GetRight(), r.Y);
-            p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90);
-            p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90);
-            p.CloseFigure();
+            GraphicsPath p;
+            float noteSize = 16, charSize = 13;
+            if (ring12) {
+                ringKeyPath(p, k);
+                noteSize = max(11.f, ringR * 0.122f); charSize = max(9.f, ringR * 0.1f);
+                const float turn = (k + 0.5f) * (float)TAU / 12, at = k == 12 ? 0 : ringR * (1 + RIM) / 2;
+                const float cx = ringMid.X + at * sinf(turn), cy = ringMid.Y - at * cosf(turn);
+                // Places the two lines of text around the middle of the pad.
+                r = RectF(cx - 30, 0, 60, cy + (noteSize + charSize) * 0.6f + 10);
+            } else {                                  // rounded at the bottom only
+                const float d = 12;
+                p.AddLine(r.X, r.Y, r.GetRight(), r.Y);
+                p.AddArc(r.GetRight() - d, r.GetBottom() - d, d, d, 0, 90);
+                p.AddArc(r.X, r.GetBottom() - d, d, d, 90, 90);
+                p.CloseFigure();
+            }
             SolidBrush b(fill); Pen e(black ? Color(255, 14, 19, 28) : Color(255, 120, 138, 134), 1);
             g.FillPath(&b, &p); g.DrawPath(&e, &p);
             const float push = down ? 2.f : 0.f;
-            text(g, std::wstring(1, KEY_CHAR[k]), RectF(r.X, r.GetBottom() - 50 + push, r.Width, 20), ghost, 13);
-            text(g, KEY_NOTE[k], RectF(r.X, r.GetBottom() - 32 + push, r.Width, 24), name, 16, StringAlignmentCenter, FontStyleBold);
+            text(g, std::wstring(1, KEY_CHAR[k]), RectF(r.X, r.GetBottom() - (ring12 ? 20 + noteSize * 1.2f + charSize * 0.6f : 50) + push, r.Width, 20), ghost, charSize);
+            text(g, KEY_NOTE[k], RectF(r.X, r.GetBottom() - (ring12 ? 10 + noteSize * 0.6f + 12 : 32) + push, r.Width, 24), name, noteSize, StringAlignmentCenter, FontStyleBold);
         }
     wchar_t secs[16];
     swprintf(secs, 16, L"%g s", SUSTAIN[sustain]);
@@ -1208,9 +1261,10 @@ static void paint(HDC dc) {
     g.Clear(T.desk);
     g.ScaleTransform(scale, scale);
     drawPaper(g);
-    for (int i = B_DRAW; i < S_VOLUME; i++) if (i != B_THEME && i != B_MIRROR) button(g, i);
+    for (int i = B_DRAW; i < S_VOLUME; i++) if (i != B_THEME && i != B_MIRROR && i != B_RING) button(g, i);
     toggleSwitch(g, B_THEME, dark);
     toggleSwitch(g, B_MIRROR, mirror);
+    toggleSwitch(g, B_RING, ring12);
     slider(g, S_VOLUME); slider(g, S_PITCH);
     drawLayers(g);
     drawPiano(g);
@@ -1290,8 +1344,8 @@ static void toggleLayers() {
     growWindow(layersOpen, PANEL_W, true, added);
     reveal(active);
 }
+static int pianoAdded = 0;                            // how much taller the keyboard made the window
 static void togglePiano() {
-    static int added = 0;
     typedKeys = 0; mouseKey = -1;
     updateKeys();
     pianoOpen = !pianoOpen;
@@ -1299,7 +1353,17 @@ static void togglePiano() {
         struck = true;                                // opens ready to play as a piano
         ensureAudio();                                // keep sound ready, so the first key is quick
     }
-    growWindow(pianoOpen, PIANO_H, false, added);
+    growWindow(pianoOpen, ring12 ? RING_H : PIANO_H, false, pianoAdded);
+}
+static void toggleRing() {
+    typedKeys = 0; mouseKey = -1;
+    updateKeys();
+    ring12 = !ring12;
+    const DWORD v = ring12;
+    RegSetKeyValueW(HKEY_CURRENT_USER, SETTINGS, L"CircularKeys", REG_DWORD, &v, sizeof v);
+    int change = max(0, pianoAdded - (int)lround(PIANO_H * scale));
+    if (ring12) { growWindow(true, RING_H - PIANO_H, false, change); pianoAdded += change; }
+    else { pianoAdded -= change; growWindow(false, 0, false, change); }
 }
 static void openFile(const std::wstring* path) {      // nothing given: ask
     if (path) openPath(*path); else openDialog();
@@ -1345,6 +1409,7 @@ static void act(int id) {
     else if (id == B_PIANO) togglePiano();
     else if (id == B_HORN) struck = false;
     else if (id == B_STRUCK) struck = true;
+    else if (id == B_RING) toggleRing();
     else if (id == B_SUSUP) sustain++;
     else if (id == B_SUSDOWN) sustain--;
     else if (id == B_OCTUP) octave++;
@@ -1394,7 +1459,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_GETMINMAXINFO: {
         const UINT d = GetDpiForWindow(h);
-        RECT r = {0, 0, MulDiv(980, d, 96), MulDiv(pianoOpen ? 440 + (int)PIANO_H : 480, d, 96)};
+        RECT r = {0, 0, MulDiv(980, d, 96), MulDiv(pianoOpen ? (int)(ABOVE_MIN + PIANO_H) : 480, d, 96)};
         AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, d);
         ((MINMAXINFO*)l)->ptMinTrackSize = {r.right - r.left, r.bottom - r.top};
         return 0;
@@ -1582,7 +1647,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     r.bottom = min(r.bottom, r.top + room.bottom - room.top);
     HWND h = CreateWindowExW(0, L"WaveSketch", L"WaveSketch", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
-    loadTheme();
+    loadSettings();
     ShowWindow(h, show);
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
