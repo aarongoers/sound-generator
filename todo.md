@@ -21,5 +21,5 @@
   * ~~octaves~~
   * ~~piano mode~~
   * ~~multi key~~
-* 
+* ~~layers~~
 

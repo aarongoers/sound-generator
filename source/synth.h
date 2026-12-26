@@ -36,17 +36,29 @@ inline void fft(std::vector<std::complex<double>>& a, bool inverse) {
 
 // Copies of the wave with fewer and fewer harmonics, so high notes don't
 // produce false (aliased) tones. The constant offset is removed too.
+typedef std::vector<std::complex<double>> Spectrum;
 struct WaveBank {
     float t[LEVELS][TABLE_N];
     bool silent = true;
 
     static int harmonics(int level) { return (WAVE_N / 2 - 1) >> level; }
 
+    // Adds one wave, repeated a whole number of times, into a mix. Working by harmonics
+    // means repeats too fine to represent are left out instead of turning into false tones.
+    static void mixIn(Spectrum& mix, const float* wave, double amount, int repeat) {
+        Spectrum w(wave, wave + WAVE_N);
+        fft(w, false);
+        for (int h = 1; h * repeat < WAVE_N / 2; h++) {
+            mix[h * repeat] += w[h] * amount;
+            mix[WAVE_N - h * repeat] += w[WAVE_N - h] * amount;
+        }
+    }
     void build(const float* wave) {
-        std::vector<std::complex<double>> spec(wave, wave + WAVE_N);
-        fft(spec, false);
-        spec[0] = 0;
-        spec[WAVE_N / 2] = 0;
+        Spectrum mix(WAVE_N);
+        mixIn(mix, wave, 1, 1);
+        build(mix);
+    }
+    void build(const Spectrum& spec) {
         double peak = 0;
         for (int l = 0; l < LEVELS; l++) {
             std::vector<std::complex<double>> s(TABLE_N);

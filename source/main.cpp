@@ -26,8 +26,26 @@ using namespace Gdiplus;
 // ---------- shared state ----------
 typedef std::vector<float> Wave;
 static HWND hwnd;
-static Wave wave(WAVE_N, 0.f);
-static std::vector<Wave> undoList, redoList;
+
+// Layers: each is its own wave. The sound is always all of them added together.
+struct Layer {
+    Wave w = Wave(WAVE_N, 0.f);
+    int id = 0;                               // gives the layer its number and color
+    double level = 1;                         // how much it adds to the mix, 0..1
+    bool on = true;                           // off: kept, but left out of the mix
+    int repeat = 1;                           // how many times it fits across the main wave
+    bool operator==(const Layer& o) const { return id == o.id && on == o.on && level == o.level && repeat == o.repeat && w == o.w; }
+};
+struct Doc { std::vector<Layer> layers; int active; double gain; };
+static const int MAX_LAYERS = 8, MAX_REPEAT = 16;
+static std::vector<Layer> layers(1);
+static int active = 0;
+static bool picked = true;                    // false: no layer selected, just looking at the whole
+static double mixGain = 1;                    // height of the combined wave; Fit sets it
+static double mixPeak = 0;                    // height the layers add up to before that
+static Wave wave(WAVE_N, 0.f);                // the selected layer's line, as it is being edited
+static Wave master(WAVE_N, 0.f);              // all layers added up, turned down to fit if need be
+static std::vector<Doc> undoList, redoList;
 
 static CRITICAL_SECTION lock;                 // guards bank; only ever held for a moment
 static Synth::Bank bank;
@@ -48,7 +66,7 @@ static HANDLE audioThread;
 static bool audioRunning = false;               // guarded by lock
 static const UINT WM_AUDIO_FAILED = WM_APP + 1;
 
-static const double VOLUME_DEFAULT = 0.4, NOTE_DEFAULT = 57;   // MIDI note number, 57 = A3 = 220 Hz
+static const double VOLUME_DEFAULT = 0.5, NOTE_DEFAULT = 57;   // MIDI note number, 57 = A3 = 220 Hz
 static const double NOTE_LO = 12, NOTE_HI = 120;               // C0 (16 Hz) to C9 (8372 Hz)
 static double volume = VOLUME_DEFAULT, note = NOTE_DEFAULT;
 static std::wstring problem;
@@ -194,33 +212,95 @@ static void startTone() {
 }
 
 // ---------- editing ----------
-static bool blank() { return std::all_of(wave.begin(), wave.end(), [](float v) { return v == 0; }); }
+static bool isBlank(const Wave& w) { return std::all_of(w.begin(), w.end(), [](float v) { return v == 0; }); }
+static bool blank() { return isBlank(wave); }         // the selected layer
+static bool allBlank() {
+    for (int k = 0; k < (int)layers.size(); k++) if (!isBlank(k == active ? wave : layers[k].w)) return false;
+    return true;
+}
 static void waveChanged() {
+    layers[active].w = wave;
+    Spectrum mix(WAVE_N);
+    std::fill(master.begin(), master.end(), 0.f);
+    for (const Layer& l : layers) {
+        if (!l.on || l.level <= 0 || isBlank(l.w)) continue;
+        WaveBank::mixIn(mix, l.w.data(), l.level * mixGain, l.repeat);
+        for (int i = 0; i < WAVE_N; i++) master[i] += (float)(l.level * l.w[(i * l.repeat) & (WAVE_N - 1)]);
+    }
+    mixPeak = 0;
+    for (float v : master) mixPeak = max(mixPeak, (double)fabsf(v));
+    const double fit = min(mixGain, mixPeak > 0 ? 1 / mixPeak : mixGain);   // never taller than the paper
+    for (float& v : master) v = (float)(v * fit);
     auto fresh = std::make_shared<WaveBank>();
-    fresh->build(wave.data());
+    fresh->build(mix);
     Synth::Bank next = fresh;
     EnterCriticalSection(&lock);
     bank.swap(next);
     LeaveCriticalSection(&lock);
 }
-static void remember(const Wave& before) {
-    if (before == wave) return;
+static Doc now() {
+    Doc d = {layers, active, mixGain};
+    d.layers[active].w = wave;
+    return d;
+}
+static void rememberDoc(const Doc& before) {
+    if (before.layers == now().layers && before.gain == mixGain) return;
     undoList.push_back(before);
     if (undoList.size() > 100) undoList.erase(undoList.begin());
     redoList.clear();
 }
-static void step(std::vector<Wave>& from, std::vector<Wave>& to) {
+static void remember(const Wave& before) {            // when only the selected layer's line changed
+    if (before == wave) return;
+    Doc d = {layers, active, mixGain};
+    d.layers[active].w = before;
+    rememberDoc(d);
+}
+static void showDoc(const Doc& d) {
+    layers = d.layers;
+    active = d.active;
+    mixGain = d.gain;
+    if (layers.size() == 1) picked = true;
+    wave = layers[active].w;
+    waveChanged();
+}
+static void step(std::vector<Doc>& from, std::vector<Doc>& to) {
     if (from.empty()) return;
-    to.push_back(wave);
-    wave = from.back();
+    to.push_back(now());
+    const Doc d = from.back();
     from.pop_back();
+    showDoc(d);
+}
+static void selectLayer(int k) {
+    layers[active].w = wave;
+    active = std::clamp(k, 0, (int)layers.size() - 1);
+    wave = layers[active].w;
+    picked = true;
+}
+static void deselect() { if (layers.size() > 1) picked = false; }   // a lone layer stays selected
+static void addLayer() {
+    const Doc before = now();
+    Layer l;
+    while (std::any_of(layers.begin(), layers.end(), [&](const Layer& o) { return o.id == l.id; })) l.id++;
+    layers.push_back(l);
+    selectLayer((int)layers.size() - 1);
+    rememberDoc(before);
+    waveChanged();
+}
+static void removeLayer() {
+    const Doc before = now();
+    layers.erase(layers.begin() + active);
+    active = min(active, (int)layers.size() - 1);
+    wave = layers[active].w;
+    if (layers.size() == 1) picked = true;
+    if (layers.size() == 1) mixGain = 1;          // a lone layer sounds just as it's drawn
+    rememberDoc(before);
     waveChanged();
 }
 static void deleteWave() {
-    Wave before = wave;
+    const Doc before = now();
     std::fill(wave.begin(), wave.end(), 0.f);
-    remember(before);
-    stopTone();
+    if (allBlank()) { stopTone(); mixGain = 1; }
+    rememberDoc(before);
     waveChanged();
 }
 static void loadShape(int s) {
@@ -262,13 +342,19 @@ static bool canFit(double* mid = nullptr, double* half = nullptr) {
     if (mid) { *mid = m; *half = h; }
     return h > 0.002 && (fabs(m) > 1e-3 || fabs(h - FULL) > 1e-3);
 }
+static double fitGain() { return mixPeak > 0.002 ? std::clamp(FULL / mixPeak, 0.05, 20.0) : mixGain; }
+static bool canFitMix() { return fabs(fitGain() - mixGain) > 1e-3 * mixGain; }
+// Fills the paper with the selected layer, then with the combined wave. The second part
+// scales the whole mix, so the balance between layers stays as the sliders have it.
 static void fitWave() {
+    const Doc before = now();
     double m, h;
-    if (!canFit(&m, &h)) return;
-    const Wave before = wave;
-    for (float& v : wave) v = (float)((v - m) / h * FULL);
-    remember(before);
+    if (picked && canFit(&m, &h)) for (float& v : wave) v = (float)((v - m) / h * FULL);
+    waveChanged();                                    // measures the new mix
+    mixGain = fitGain();
+    if (fabs(mixGain - 1) < 1e-3) mixGain = 1;
     waveChanged();
+    rememberDoc(before);
 }
 
 // Mirror mode: every edit is also made on the other side of the middle, flipped both
@@ -448,20 +534,40 @@ static void strokePart(double x, double y) {
     } else applyTool(x, y);
     lastX = x; lastY = y;
 }
-static void strokeTo(double x, double y) {
+static void strokeWithin(double x, double y) {
     x = std::clamp(x, 0.0, WAVE_N - 1.0);
-    y = std::clamp(y, -1.0, 1.0);
     const double half = WAVE_N / 2;
     if (mirror && (lastX - half) * (x - half) < 0)    // crossing the middle: one side at a time
         strokePart(half, lastY + (y - lastY) * (half - lastX) / (x - lastX));
     strokePart(x, y);
+}
+// A layer that repeats can be edited at any of its repeats. Positions here count samples
+// along all of them; a drag from one repeat into the next carries on at its start.
+static double lastU;
+static double alongRepeats(double u) { return std::clamp(u, 0.0, (double)WAVE_N * layers[active].repeat - 1); }
+static void strokeTo(double u, double y) {
+    u = alongRepeats(u);
+    y = std::clamp(y, -1.0, 1.0);
+    int cell = (int)(lastU / WAVE_N);
+    const int last = (int)(u / WAVE_N), dir = last > cell ? 1 : -1;
+    while (cell != last) {
+        const double edge = (double)WAVE_N * (dir > 0 ? cell + 1 : cell);
+        const double at = lastY + (y - lastY) * (u == lastU ? 0 : (edge - lastU) / (u - lastU));
+        strokeWithin(dir > 0 ? WAVE_N - 1 : 0, at);
+        cell += dir;
+        lastU = edge; lastY = at;
+        lastX = dir > 0 ? 0 : WAVE_N - 1;
+    }
+    strokeWithin(u - (double)cell * WAVE_N, y);
+    lastU = u;
     waveChanged();
 }
 
 // ---------- files ----------
-static Wave savedWave(WAVE_N, 0.f);
+static std::vector<Layer> savedLayers(1);
+static double savedGain = 1;
 static std::wstring filePath;
-static bool dirty() { return wave != savedWave; }
+static bool dirty() { layers[active].w = wave; return mixGain != savedGain || !(layers == savedLayers); }
 static void updateTitle() {
     static std::wstring shown;
     std::wstring name = filePath.empty() ? L"" : filePath.substr(filePath.find_last_of(L"\\/") + 1);
@@ -474,8 +580,12 @@ static bool writeFile(const std::wstring& path) {
     const std::wstring tmp = path + L".tmp";
     FILE* f = _wfopen(tmp.c_str(), L"wb");
     if (!f) return false;
-    fprintf(f, "WaveSketch 1\nvolume %.4f\npitch %.4f\npoints %d\n", volume, note, WAVE_N);
-    for (float v : wave) fprintf(f, "%.6g\n", v);
+    const Doc d = now();
+    fprintf(f, "WaveSketch 3\nvolume %.4f\npitch %.4f\nlayers %d selected %d\nheight %.9g\n", volume, note, (int)d.layers.size(), d.active, d.gain);
+    for (const Layer& l : d.layers) {
+        fprintf(f, "layer %d on %d level %.4f repeat %d points %d\n", l.id + 1, l.on, l.level, l.repeat, WAVE_N);
+        for (float v : l.w) fprintf(f, "%.9g\n", v);
+    }
     const bool bad = ferror(f);
     if (fclose(f) || bad || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(tmp.c_str());
@@ -487,22 +597,42 @@ static bool readFile(const std::wstring& path) {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return false;
     double v = 0, n = 0;
-    int ver = 0, count = 0;
-    Wave w(WAVE_N);
-    bool ok = fscanf(f, "WaveSketch %d volume %lf pitch %lf points %d", &ver, &v, &n, &count) == 4 &&
-              ver == 1 && count == WAVE_N && std::isfinite(v) && std::isfinite(n);
-    for (int i = 0; ok && i < WAVE_N; i++) {
-        ok = fscanf(f, "%f", &w[i]) == 1 && std::isfinite(w[i]);
-        w[i] = std::clamp(w[i], -1.f, 1.f);
+    int ver = 0, count = 1;
+    Doc d = {{}, 0, 1};
+    bool ok = fscanf(f, "WaveSketch %d volume %lf pitch %lf", &ver, &v, &n) == 3 && std::isfinite(v) && std::isfinite(n);
+    if (ok && (ver == 2 || ver == 3)) ok = fscanf(f, " layers %d selected %d", &count, &d.active) == 2 && count >= 1 && count <= MAX_LAYERS;
+    else ok = ok && ver == 1;                         // files from before there were layers
+    if (ok && ver == 3) ok = fscanf(f, " height %lf", &d.gain) == 1 && d.gain >= 0.05 && d.gain <= 20;
+    unsigned used = 0;
+    for (int k = 0; ok && k < count; k++) {
+        Layer l;
+        int points = 0;
+        if (ver >= 2) {
+            int on = 1;
+            ok = fscanf(f, " layer %d", &l.id) == 1 && (ver == 2 || fscanf(f, " on %d", &on) == 1) &&
+                 fscanf(f, " level %lf repeat %d", &l.level, &l.repeat) == 2 && std::isfinite(l.level) &&
+                 l.id >= 1 && l.id <= MAX_LAYERS && !(used >> l.id & 1) && l.repeat >= 1 && l.repeat <= MAX_REPEAT;
+            if (!ok) break;
+            l.on = on != 0;
+            used |= 1u << l.id--;
+            l.level = std::clamp(l.level, 0.0, 1.0);
+        }
+        ok = fscanf(f, " points %d", &points) == 1 && points == WAVE_N;
+        for (int i = 0; ok && i < WAVE_N; i++) {
+            ok = fscanf(f, "%f", &l.w[i]) == 1 && std::isfinite(l.w[i]);
+            l.w[i] = std::clamp(l.w[i], -1.f, 1.f);
+        }
+        d.layers.push_back(l);
     }
     fclose(f);
     if (!ok) return false;
     volume = std::clamp(v, 0.0, 1.0);
     note = std::clamp(n, NOTE_LO, NOTE_HI);
-    wave = w;
+    d.active = std::clamp(d.active, 0, count - 1);
+    picked = true;
+    showDoc(d);
     undoList.clear(); redoList.clear();
     pushParams();
-    waveChanged();
     return true;
 }
 static bool askPath(bool saving, std::wstring& path) {
@@ -528,7 +658,8 @@ static bool save(bool as) {
         return false;
     }
     filePath = path;
-    savedWave = wave;
+    savedLayers = now().layers;
+    savedGain = mixGain;
     return true;
 }
 static bool okToDiscard() {
@@ -542,7 +673,8 @@ static void openPath(const std::wstring& path) {
         return;
     }
     filePath = path;
-    savedWave = wave;
+    savedLayers = now().layers;
+    savedGain = mixGain;
 }
 static void openDialog() {
     std::wstring path;
@@ -552,13 +684,15 @@ static void openDialog() {
 // With nothing drawn there's nothing to play, so blink "Draw one wave here" instead.
 static const UINT_PTR BLINK_TIMER = 2;
 static int blinks = 0;                                // half-blinks left; odd means hidden
+static void startBlink() {
+    if (blinks) return;
+    blinks = 7;
+    SetTimer(hwnd, BLINK_TIMER, 180, nullptr);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
 static bool nudgeToDraw() {
-    if (!blank()) return false;
-    if (!blinks) {
-        blinks = 7;
-        SetTimer(hwnd, BLINK_TIMER, 180, nullptr);
-        InvalidateRect(hwnd, nullptr, FALSE);
-    }
+    if (!allBlank()) return false;
+    startBlink();
     return true;
 }
 
@@ -575,7 +709,7 @@ static void updateKeys() {
     if (now == was) return;
     for (int k = 0; k < KEYS; k++)
         if ((now & ~was) >> k & 1) { keyFreq[k] = noteFreq(12 * (octave + 1) + k); keyPresses[k]++; }
-    if (now & ~was) { ensureAudio(); nudgeToDraw(); }
+    if (now & ~was) { stopTone(); ensureAudio(); nudgeToDraw(); }   // a key takes over from the Play tone
     keysHeld = now;
     InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -590,10 +724,16 @@ static int keyAt(float x, float y) {
 enum Id { NONE, B_DRAW, B_NUDGE, B_SMOOTH, B_SHARPEN, B_ERASE, B_MIRROR, B_UNDO, B_REDO, B_DELETE,
           B_OPEN, B_SAVE, B_SAVEAS, B_SINE, B_TRI, B_SQUARE, B_SAW, B_REVERSE, B_LESS, B_FIT, B_MORE, B_THEME, B_PLAY, B_STOP, B_PIANO, B_OCTUP, B_OCTDOWN,
           B_HORN, B_STRUCK, B_SUSDOWN, B_SUSUP,
-          B_VRESET, B_PRESET, B_DOWN, B_UP, S_VOLUME, S_PITCH, ID_COUNT, PAPER, PIANO };
+          B_VRESET, B_PRESET, B_DOWN, B_UP, B_LAYERS, B_ADDLAYER, B_REMOVELAYER, S_VOLUME, S_PITCH, ID_COUNT, PAPER, PIANO, SCROLLER, LAYERBOX,
+          LAYER0 = 200 };
+// Controls inside the layer list are numbered LAYER0 + PARTS * layer + part.
+enum Part { ROW, FEWER, MOREREP, LEVEL, POWER, PARTS };
+static bool isLayer(int id) { return id >= LAYER0; }
+static int layerOf(int id) { return (id - LAYER0) / PARTS; }
+static int partOf(int id) { return (id - LAYER0) % PARTS; }
 static RectF R[ID_COUNT];
 static const wchar_t* LABEL[ID_COUNT] = {L"", L"Draw", L"Nudge", L"Smooth", L"Sharpen", L"Erase", L"Mirror", L"Undo", L"Redo", L"Delete wave",
-    L"Open", L"Save", L"Save as", L"Sine", L"Triangle", L"Square", L"Sawtooth", L"Reverse", L"", L"Fit", L"", L"Dark mode", L"Play", L"Stop", L"Keyboard", L"", L"", L"Horn", L"Piano", L"", L"", L"Reset", L"Reset", L"", L"", L"Volume", L"Pitch"};
+    L"Open", L"Save", L"Save as", L"Sine", L"Triangle", L"Square", L"Sawtooth", L"Reverse", L"", L"Fit", L"", L"Dark mode", L"Play", L"Stop", L"Keyboard", L"", L"", L"Horn", L"Piano", L"", L"", L"Reset", L"Reset", L"", L"", L"Layers", L"Add layer", L"Remove", L"Volume", L"Pitch"};
 static RectF paper, cycle;
 static float scale = 1, W, H;
 static int hot, pressed, focusId;
@@ -603,6 +743,27 @@ static float mouseX = -1, mouseY = -1;
 
 static const float PIANO_H = 188;
 static RectF octaveLabel, sustainLabel, soundBox, octaveBox;
+static const float LAYERS_W = 206, PANEL_W = LAYERS_W + 32, ROW_H = 68, ROW_STEP = 74;
+static bool layersOpen = false;
+static RectF listBox, layerBox;
+static float listScroll = 0;
+static float listExtra() { return max(0.f, layers.size() * ROW_STEP - (ROW_STEP - ROW_H) - listBox.Height); }
+static RectF layerRect(int k, int part) {
+    const RectF row(listBox.X, listBox.Y + k * ROW_STEP - listScroll, listBox.Width - (listExtra() > 0 ? 12 : 0), ROW_H);
+    const float right = row.GetRight();
+    if (part == FEWER) return RectF(right - 92, row.Y + 6, 26, 26);
+    if (part == MOREREP) return RectF(right - 34, row.Y + 6, 26, 26);
+    if (part == POWER) return RectF(row.X + 5, row.Y + 5, 36, 28);
+    if (part == LEVEL) return RectF(row.X + 6, row.Y + 38, row.Width - 12, 24);
+    return row;
+}
+static void scrollTo(float y) { listScroll = std::clamp(y, 0.f, listExtra()); }
+static void reveal(int k) {
+    const float top = k * ROW_STEP;
+    if (top < listScroll) scrollTo(top);
+    else if (top + ROW_H > listScroll + listBox.Height) scrollTo(top + ROW_H - listBox.Height);
+    else scrollTo(listScroll);
+}
 static void layout() {
     RECT c; GetClientRect(hwnd, &c);
     W = c.right / scale; H = c.bottom / scale;
@@ -615,7 +776,17 @@ static void layout() {
     right(B_DELETE, 104, 12); right(B_REDO, 56, 6); right(B_UNDO, 56, 12);
     right(B_SAVEAS, 72, 6); right(B_SAVE, 56, 6); right(B_OPEN, 56, 12);
     R[B_MIRROR] = RectF(std::clamp(W / 2 - 46, R[B_ERASE].GetRight() + 6, max(R[B_ERASE].GetRight() + 6, x - 92)), 19, 92, 30);
-    paper = RectF(m, 86, W - 2 * m, bottom - 86 - 152);
+    R[B_LAYERS] = RectF(m, 61, 92, 28);
+    const float inset = layersOpen ? PANEL_W : 0;
+    paper = RectF(m + inset, 99, W - 2 * m - inset, bottom - 99 - 152);
+    R[B_ADDLAYER] = R[B_REMOVELAYER] = listBox = layerBox = RectF();
+    if (layersOpen) {
+        layerBox = RectF(m, paper.Y, LAYERS_W + 20, paper.Height);
+        R[B_ADDLAYER] = RectF(m + 10, paper.Y + 10, 100, 34);
+        R[B_REMOVELAYER] = RectF(m + 116, paper.Y + 10, 100, 34);
+        listBox = RectF(m + 10, paper.Y + 52, LAYERS_W, paper.Height - 62);
+    }
+    scrollTo(listScroll);
     const float side = paper.Width * 0.1f;
     cycle = RectF(paper.X + side, paper.Y + 18, paper.Width - 2 * side, paper.Height - 36);
     const float ry = paper.GetBottom() + 12;
@@ -667,33 +838,48 @@ static void layout() {
     R[B_UP] = RectF(px + pw - 32, by + 28, 32, 32);
 }
 static bool enabled(int id) {
+    if (isLayer(id)) {
+        if (!layersOpen || layerOf(id) >= (int)layers.size()) return false;
+        const int n = layers[layerOf(id)].repeat;
+        return partOf(id) == FEWER ? n > 1 : partOf(id) == MOREREP ? n < MAX_REPEAT : true;
+    }
     switch (id) {
+        case B_ADDLAYER: return layersOpen && layers.size() < MAX_LAYERS;
+        case B_REMOVELAYER: return layersOpen && picked && layers.size() > 1;
+        case B_SINE: case B_TRI: case B_SQUARE: case B_SAW: return picked;
         case B_UNDO: return !undoList.empty();
         case B_REDO: return !redoList.empty();
-        case B_DELETE: return !blank();
-        case S_PITCH: return !pianoOpen;
-        case B_PLAY: return !pianoOpen && !playing;
-        case B_STOP: return !pianoOpen && playing;
+        case B_DELETE: return picked && !blank();
+        case B_PLAY: return !playing;
+        case B_STOP: return playing;
         case B_HORN: case B_STRUCK: return pianoOpen;
         case B_SUSUP: return pianoOpen && struck && sustain < SUSTAINS - 1;
         case B_SUSDOWN: return pianoOpen && struck && sustain > 0;
         case B_OCTUP: return pianoOpen && octave < 8;
         case B_OCTDOWN: return pianoOpen && octave > 0;
         case B_SAVE: return dirty();
-        case B_SAVEAS: return !blank();
-        case B_REVERSE: return !blank();
-        case B_LESS: return peak() > PEAK_STEP * 1.001;
-        case B_MORE: return !blank() && peak() < 0.999;
-        case B_FIT: return canFit();
+        case B_SAVEAS: return !allBlank();
+        case B_REVERSE: return picked && !blank();
+        case B_LESS: return picked && peak() > PEAK_STEP * 1.001;
+        case B_MORE: return picked && !blank() && peak() < 0.999;
+        case B_FIT: return (picked && canFit()) || canFitMix();
         case B_VRESET: return volume != VOLUME_DEFAULT;
-        case B_PRESET: return !pianoOpen && note != NOTE_DEFAULT;
-        case B_DOWN: return !pianoOpen && note > NOTE_LO;
-        case B_UP: return !pianoOpen && note < NOTE_HI;
+        case B_PRESET: return note != NOTE_DEFAULT;
+        case B_DOWN: return note > NOTE_LO;
+        case B_UP: return note < NOTE_HI;
     }
     return true;
 }
 static int hit(float x, float y) {
     for (int i = 1; i < ID_COUNT; i++) if (R[i].Contains(x, y)) return i;
+    if (listBox.Contains(x, y)) {
+        if (listExtra() > 0 && x > listBox.GetRight() - 12) return SCROLLER;
+        for (int k = 0; k < (int)layers.size(); k++)
+            for (int part = POWER; part >= ROW; part--)
+                if (layerRect(k, part).Contains(x, y)) return LAYER0 + PARTS * k + part;
+        return LAYERBOX;
+    }
+    if (layerBox.Contains(x, y)) return LAYERBOX;
     return paper.Contains(x, y) ? PAPER : keyAt(x, y) >= 0 ? PIANO : NONE;
 }
 
@@ -709,6 +895,13 @@ static const Theme NIGHT = {
     {255, 38, 49, 55}, {255, 50, 63, 70}, {255, 72, 90, 97}, {255, 112, 130, 132}, {255, 255, 140, 135}};
 static Theme T = LIGHT;
 static bool dark = false;
+static Color layerColor(int id, int alpha = 255) {
+    static const int C[2][MAX_LAYERS] = {
+        {0x2846D2, 0xD2560A, 0x00866E, 0xBE2888, 0x9A7400, 0x0085B8, 0x8A4A2C, 0x5B8A12},
+        {0x82A0FF, 0xFF9D57, 0x43CFB2, 0xF57FCB, 0xE3BE4A, 0x5CC6F2, 0xD6A284, 0xA6D15C}};
+    const int c = C[dark][id];
+    return Color((BYTE)alpha, c >> 16 & 255, c >> 8 & 255, c & 255);
+}
 
 static void applyTheme() {
     T = dark ? NIGHT : LIGHT;
@@ -754,7 +947,7 @@ static void ring(Graphics& g, RectF r) {
 static void button(Graphics& g, int id) {
     RectF r = R[id];
     if (r.Width <= 0) return;
-    const bool on = enabled(id), sel = (id >= B_DRAW && id <= B_ERASE && tool == id - B_DRAW) || (id == B_PIANO && pianoOpen) ||
+    const bool on = enabled(id), sel = (id >= B_DRAW && id <= B_ERASE && tool == id - B_DRAW) || (id == B_PIANO && pianoOpen) || (id == B_LAYERS && layersOpen) ||
                                    (id == B_HORN && !struck) || (id == B_STRUCK && struck);
     const bool primary = id == B_PLAY && on;
     Color fill = sel ? T.text : primary ? T.ink : hot == id && on ? T.hover : on ? T.surface : T.desk;
@@ -778,12 +971,19 @@ static void button(Graphics& g, int id) {
         Pen pen(ink, 2);
         pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
         g.DrawLines(&pen, v, 3);
+    } else if (id == B_LAYERS) {                      // arrow: right to open, left to close
+        text(g, LABEL[id], RectF(box.X + 4, box.Y, box.Width - 26, box.Height), ink, 13);
+        const float cx = box.GetRight() - 17, cy = box.Y + box.Height / 2, out = layersOpen ? -1.f : 1.f;
+        const PointF v[] = {{cx - 2.5f * out, cy - 5}, {cx + 2.5f * out, cy}, {cx - 2.5f * out, cy + 5}};
+        Pen pen(ink, 2);
+        pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+        g.DrawLines(&pen, v, 3);
     } else if (id == B_DOWN || id == B_UP || id == B_LESS || id == B_MORE || id == B_OCTUP || id == B_OCTDOWN || id == B_SUSUP || id == B_SUSDOWN) {
         const float cx = box.X + box.Width / 2, cy = box.Y + box.Height / 2;
         SolidBrush ib(ink);
         g.FillRectangle(&ib, cx - 6, cy - 1, 12.f, 2.f);
         if (id == B_UP || id == B_MORE || id == B_OCTUP || id == B_SUSUP) g.FillRectangle(&ib, cx - 1, cy - 6, 2.f, 12.f);
-    } else text(g, LABEL[id], box, ink, (id >= B_SINE && id <= B_FIT) || id == B_VRESET || id == B_PRESET ? 13.f : 14.f);
+    } else text(g, id == B_DELETE && layers.size() > 1 ? L"Clear layer" : LABEL[id], box, ink, (id >= B_SINE && id <= B_FIT) || id == B_VRESET || id == B_PRESET || id == B_ADDLAYER || id == B_REMOVELAYER ? 13.f : 14.f);
     if (showFocus && focusId == id) ring(g, box);
 }
 static void toggleSwitch(Graphics& g, int id, bool on) {
@@ -839,34 +1039,58 @@ static void drawPaper(Graphics& g) {
     g.DrawLine(&strong, cycle.X, paper.Y, cycle.X, paper.GetBottom());
     g.DrawLine(&strong, cycle.GetRight(), paper.Y, cycle.GetRight(), paper.GetBottom());
 
-    if (mirror) {
-        Pen fold(T.ink, 1.5f);
+    if (mirror && picked) {
+        Pen fold(layerColor(layers[active].id), 1.5f);
         fold.SetDashStyle(DashStyleDash);
-        const float fx = cycle.X + cycle.Width / 2;
-        g.DrawLine(&fold, fx, paper.Y, fx, paper.GetBottom());
+        for (int k = 0; k < layers[active].repeat; k++) {
+            const float fx = cycle.X + cycle.Width * (k + 0.5f) / layers[active].repeat;
+            g.DrawLine(&fold, fx, paper.Y, fx, paper.GetBottom());
+        }
     }
-    const bool empty = blank();
-    const bool inside = hot == PAPER && !pressed;
+    const Layer& mine = layers[active];
+    const bool inside = hot == PAPER && !pressed && picked;
     if ((inside || pressed == PAPER) && tool != DRAW) {
         const bool nudging = tool == NUDGE && pressed == PAPER;
-        const float hw = cycle.Width * (float)(nudging ? nudgeReach() : radius()) / WAVE_N;
-        const float cx = nudging ? cycle.X + cycle.Width * (float)nudgeX / WAVE_N : std::clamp(mouseX, cycle.X, cycle.GetRight());
-        SolidBrush band(T.band);
-        g.FillRectangle(&band, cx - hw, paper.Y, 2 * hw, paper.Height);
-        if (mirror) g.FillRectangle(&band, 2 * cycle.X + cycle.Width - cx - hw, paper.Y, 2 * hw, paper.Height);
+        const float unit = cycle.Width / (WAVE_N * mine.repeat);
+        const float hw = unit * (float)(nudging ? nudgeReach() : radius());
+        const double u = std::clamp((mouseX - cycle.X) / cycle.Width, 0.f, 1.f) * WAVE_N * mine.repeat;
+        const float at = unit * (float)(nudging ? nudgeX : u == WAVE_N * mine.repeat ? WAVE_N : fmod(u, WAVE_N));
+        GraphicsPath bands(FillModeWinding);          // one shape, so overlaps don't darken
+        for (int k = 0; k < mine.repeat; k++) {
+            const float cell = cycle.X + unit * WAVE_N * k;
+            bands.AddRectangle(RectF(cell + at - hw, paper.Y, 2 * hw, paper.Height));
+            if (mirror) bands.AddRectangle(RectF(cell + unit * WAVE_N - at - hw, paper.Y, 2 * hw, paper.Height));
+        }
+        SolidBrush band(layerColor(mine.id, 28));
+        g.FillPath(&band, &bands);
     }
-    if (!empty) {
-        std::vector<PointF> pts(WAVE_N + 1);
-        for (int copy = -1; copy <= 1; copy++) {
-            for (int i = 0; i <= WAVE_N; i++)
-                pts[i] = PointF(cycle.X + cycle.Width * (copy + (float)i / WAVE_N), mid - amp * wave[i % WAVE_N]);
-            Pen ink(copy ? T.ghost : T.ink, copy ? 2.f : 3.f);
-            ink.SetLineJoin(LineJoinRound); ink.SetStartCap(LineCapRound); ink.SetEndCap(LineCapRound);
-            g.DrawLines(&ink, pts.data(), WAVE_N + 1);
+    std::vector<PointF> pts(WAVE_N + 1);
+    auto line = [&](const Wave& w, int repeat, int copy, const Color& c, float width, bool dashed = false) {
+        for (int i = 0; i <= WAVE_N; i++)
+            pts[i] = PointF(cycle.X + cycle.Width * (copy + (float)i / WAVE_N), mid - amp * w[(i * repeat) & (WAVE_N - 1)]);
+        Pen ink(c, width);
+        if (dashed) ink.SetDashStyle(DashStyleDash);
+        ink.SetLineJoin(LineJoinRound); ink.SetStartCap(LineCapRound); ink.SetEndCap(LineCapRound);
+        g.DrawLines(&ink, pts.data(), WAVE_N + 1);
+    };
+    if (!allBlank()) {
+        const bool mixed = layers.size() > 1 || mine.level < 1 || mine.repeat > 1 || !mine.on || mixGain != 1;
+        for (int k = 0; k < (int)layers.size(); k++)
+            if ((k != active || !picked) && layers[k].on && !isBlank(layers[k].w)) line(layers[k].w, layers[k].repeat, 0, layerColor(layers[k].id, picked ? 170 : 130), 1.5f);
+        if (mixed)
+            for (int copy = -1; copy <= 1; copy++) line(master, 1, copy, Color(copy ? 70 : 255, T.text.GetR(), T.text.GetG(), T.text.GetB()), copy ? 2.f : picked ? 3.f : 4.5f);
+        if (picked && !blank())
+            for (int copy = mixed ? 0 : -1; copy <= (mixed ? 0 : 1); copy++) line(wave, mine.repeat, copy, layerColor(mine.id, copy ? 80 : mine.on ? 255 : 170), copy ? 2.f : !mine.on ? 1.5f : mixed ? 2.5f : 3.f, !mine.on);
+        if (mixed) {
+            SolidBrush bg(T.sheet);
+            g.FillRectangle(&bg, paper.X + 8, paper.Y + 7, 110.f, 22.f);
+            Pen key(T.text, 3);
+            g.DrawLine(&key, paper.X + 14, paper.Y + 18, paper.X + 34, paper.Y + 18);
+            text(g, L"Combined", RectF(paper.X + 40, paper.Y + 7, 80, 22), T.text, 13, StringAlignmentNear);
         }
     } else if (pressed != PAPER) {
         SolidBrush bg(T.sheet);
-        g.FillRectangle(&bg, W / 2 - 190, mid - 34, 380.f, 68.f);
+        g.FillRectangle(&bg, paper.X + paper.Width / 2 - 190, mid - 34, 380.f, 68.f);
         if (blinks % 2 == 0) {
             text(g, L"Draw one wave here", RectF(paper.X, mid - 32, paper.Width, 36), blinks ? T.ink : T.text, 22, StringAlignmentCenter, FontStyleBold);
             text(g, L"It repeats to make the tone. Or start from a shape below.", RectF(paper.X, mid + 4, paper.Width, 24), T.muted);
@@ -874,6 +1098,66 @@ static void drawPaper(Graphics& g) {
     }
     g.Restore(st);
     Pen e(T.edge, 1); g.DrawPath(&e, &p);
+}
+static void drawLayers(Graphics& g) {
+    if (!layersOpen) return;
+    Pen rule(T.edge, 1);
+    GraphicsPath frame; roundPath(frame, layerBox, 12);
+    g.DrawPath(&rule, &frame);
+    GraphicsState st = g.Save();
+    g.SetClip(RectF(listBox.X - 1, listBox.Y - 1, listBox.Width + 2, listBox.Height + 2));
+    for (int k = 0; k < (int)layers.size(); k++) {
+        const Layer& l = layers[k];
+        const int id = LAYER0 + PARTS * k;
+        const bool sel = picked && k == active;
+        const Color c = layerColor(l.id);
+        const RectF row = layerRect(k, ROW);
+        RectF card = row; card.Inflate(-1, -1);
+        GraphicsPath p; roundPath(p, card, 12);
+        SolidBrush fill(sel ? T.surface : isLayer(hot) && layerOf(hot) == k ? T.hover : T.desk);
+        Pen edge(sel ? c : T.edge, sel ? 2.f : 1.f);
+        g.FillPath(&fill, &p); g.DrawPath(&edge, &p);
+        const RectF pw = layerRect(k, POWER), sw(pw.X + 4, pw.Y + 6, 28, 16);
+        GraphicsPath tp; roundPath(tp, sw, 15.9f);
+        SolidBrush track(l.on ? c : hot == id + POWER ? T.hover : T.surface), dot(l.on ? T.surface : T.muted);
+        Pen te(l.on ? c : T.muted, 1.5f);
+        g.FillPath(&track, &tp); g.DrawPath(&te, &tp);
+        g.FillEllipse(&dot, l.on ? sw.GetRight() - 13 : sw.X + 3, sw.Y + 3, 10.f, 10.f);
+        if (showFocus && focusId == id + POWER) ring(g, sw);
+        text(g, L"Layer " + std::to_wstring(l.id + 1), RectF(row.X + 42, row.Y + 6, 64, 26), l.on ? T.text : T.off, 13, StringAlignmentNear, sel ? FontStyleBold : FontStyleRegular);
+        for (int part = FEWER; part <= MOREREP; part++) {
+            const RectF b = layerRect(k, part);
+            const bool on = enabled(id + part);
+            GraphicsPath bp; roundPath(bp, b, 8);
+            SolidBrush bf(on && hot == id + part ? T.hover : on ? T.surface : T.desk), ib(on ? T.text : T.off);
+            Pen be(T.edge, 1);
+            g.FillPath(&bf, &bp); g.DrawPath(&be, &bp);
+            const float cx = b.X + 13, cy = b.Y + 13;
+            g.FillRectangle(&ib, cx - 5, cy - 1, 10.f, 2.f);
+            if (part == MOREREP) g.FillRectangle(&ib, cx - 1, cy - 5, 2.f, 10.f);
+            if (showFocus && focusId == id + part) ring(g, b);
+        }
+        text(g, L"\u00D7" + std::to_wstring(l.repeat), RectF(layerRect(k, FEWER).GetRight() - 2, row.Y + 6, 36, 26), l.on ? T.text : T.off, 13, StringAlignmentCenter, FontStyleBold);
+        const RectF t = layerRect(k, LEVEL);
+        const float a = t.X + 9, len = t.Width - 18, y = t.Y + 12, x = a + len * (float)l.level;
+        const Color lc = l.on ? c : T.off;
+        Pen base(T.edge, 4), full(lc, 4);
+        base.SetStartCap(LineCapRound); base.SetEndCap(LineCapRound); full.SetStartCap(LineCapRound);
+        g.DrawLine(&base, a, y, a + len, y);
+        if (x > a) g.DrawLine(&full, a, y, x, y);
+        SolidBrush knob(T.surface); Pen kp(lc, hot == id + LEVEL || pressed == id + LEVEL ? 3.f : 2.f);
+        g.FillEllipse(&knob, x - 7, y - 7, 14.f, 14.f); g.DrawEllipse(&kp, x - 7, y - 7, 14.f, 14.f);
+        if (showFocus && focusId == id + LEVEL) ring(g, RectF(t.X + 2, t.Y + 2, t.Width - 4, t.Height - 4));
+        if (showFocus && focusId == id) { RectF in = row; in.Inflate(-5, -5); ring(g, in); }
+    }
+    if (listExtra() > 0) {
+        const float total = listBox.Height + listExtra(), h = max(24.f, listBox.Height * listBox.Height / total);
+        const float y = listBox.Y + (listBox.Height - h) * listScroll / listExtra();
+        GraphicsPath p; roundPath(p, RectF(listBox.GetRight() - 7, y, 6, h), 5.9f);
+        SolidBrush b(hot == SCROLLER || pressed == SCROLLER ? T.muted : T.edge);
+        g.FillPath(&b, &p);
+    }
+    g.Restore(st);
 }
 static void drawPiano(Graphics& g) {
     if (!pianoOpen) return;
@@ -928,6 +1212,7 @@ static void paint(HDC dc) {
     toggleSwitch(g, B_THEME, dark);
     toggleSwitch(g, B_MIRROR, mirror);
     slider(g, S_VOLUME); slider(g, S_PITCH);
+    drawLayers(g);
     drawPiano(g);
     const RectF s = R[B_SINE];
     text(g, L"Start from", RectF(20, s.Y, 80, s.Height), T.muted, 13, StringAlignmentNear);
@@ -935,10 +1220,26 @@ static void paint(HDC dc) {
         L"Drag across to soften corners. Scroll to resize.",
         L"Drag across to make the wave more triangular. Scroll to resize.", L"Drag across to flatten the wave. Scroll to resize."};
     text(g, L"Amplitude", RectF(R[B_REVERSE].GetRight(), s.Y, R[B_LESS].X - 8 - R[B_REVERSE].GetRight(), s.Height), T.muted, 13, StringAlignmentFar);
-    text(g, HELP[tool], RectF(20, 56, 400, 26), T.muted, 13, StringAlignmentNear);
-    if (!problem.empty() || (bank->silent && !blank()))
-        text(g, !problem.empty() ? problem : L"A flat line makes no sound.", RectF(420, 56, W - 440, 26),
-             problem.empty() ? T.muted : T.red, 13, StringAlignmentFar);
+    const int part = isLayer(hot) ? partOf(hot) : -1;
+    text(g, part == LEVEL ? L"How much this layer adds to the combined wave." :
+            part == FEWER || part == MOREREP ? L"How many times this layer repeats across the wave." :
+            part == POWER ? L"Turn this layer on or off without losing it." :
+            hot == LAYERBOX && layers.size() > 1 && picked ? L"Click an empty spot to deselect and see the combined wave." :
+            part == ROW ? L"Click to edit this layer. The tools only change the selected one." :
+            hot == B_FIT ? (picked ? L"Fill the space with this layer and the combined wave." : L"Fill the space with the combined wave.") :
+            !picked ? L"Showing the combined wave." : HELP[tool],
+         RectF(124, 62, 420, 26), T.muted, 13, StringAlignmentNear);
+    std::wstring note;
+    if (!problem.empty()) note = problem;
+    else if (!picked) note = L"No layer is selected. Click one to edit it.";
+    else if (!allBlank() && bank->silent) {
+        const bool heard = std::any_of(layers.begin(), layers.end(), [](const Layer& l) { return l.on && l.level > 0 && !isBlank(l.w); });
+        note = heard ? L"The combined wave is flat, so it makes no sound." : L"No drawn layer is on and turned up, so there's no sound.";
+    }
+    else if (!allBlank() && blank()) note = L"Layer " + std::to_wstring(layers[active].id + 1) + L" is empty. Draw on it, or start from a shape.";
+    else if (!layers[active].on) note = L"Layer " + std::to_wstring(layers[active].id + 1) + L" is off. You can still edit it.";
+    const bool calling = !picked && problem.empty() && blinks;      // someone tried to draw
+    if (!(calling && blinks % 2)) text(g, note, RectF(540, 62, W - 560, 26), calling ? T.ink : problem.empty() ? T.muted : T.red, 13, StringAlignmentFar);
     Graphics out(dc);
     out.DrawImage(&bmp, 0, 0, c.right, c.bottom);
 }
@@ -949,41 +1250,86 @@ static void setSlider(int id, double p) {
     if (id == S_VOLUME) volume = p; else note = NOTE_LO + p * (NOTE_HI - NOTE_LO);
     pushParams();
 }
+static void setLevel(int k, double v) {
+    layers[k].level = std::clamp(v, 0.0, 1.0);
+    waveChanged();
+}
 static void bump(int id, int dir) {
+    if (isLayer(id)) {
+        const Doc before = now();
+        const int k = layerOf(id);
+        setLevel(k, (lround(layers[k].level * 20) + dir) / 20.0);
+        rememberDoc(before);
+        return;
+    }
     if (id == S_VOLUME) volume = std::clamp((lround(volume * 20) + dir) / 20.0, 0.0, 1.0);
     else note = std::clamp(dir > 0 ? floor(note + 1.001) : ceil(note - 1.001), NOTE_LO, NOTE_HI);
     pushParams();
 }
+// Makes the window bigger when a section opens, and smaller again when it closes.
+static void growWindow(bool open, float amount, bool sideways, int& added) {
+    if (IsZoomed(hwnd)) { added = 0; layout(); return; }
+    RECT w; GetWindowRect(hwnd, &w);
+    MONITORINFO mi = {sizeof mi};
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    int size = sideways ? w.right - w.left : w.bottom - w.top, start = sideways ? w.left : w.top;
+    const int lo = sideways ? mi.rcWork.left : mi.rcWork.top, hi = sideways ? mi.rcWork.right : mi.rcWork.bottom;
+    if (open) {
+        const int now = max(size, min(size + (int)lround(amount * scale), hi - lo));
+        added = now - size;
+        size = now;
+        if (added && start + size > hi) start = max(lo, hi - size);
+    } else size -= added;
+    if (sideways) SetWindowPos(hwnd, nullptr, start, w.top, size, w.bottom - w.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    else SetWindowPos(hwnd, nullptr, w.left, start, w.right - w.left, size, SWP_NOZORDER | SWP_NOACTIVATE);
+    layout();
+}
+static void toggleLayers() {
+    static int added = 0;
+    layersOpen = !layersOpen;
+    growWindow(layersOpen, PANEL_W, true, added);
+    reveal(active);
+}
 static void togglePiano() {
-    static int added = 0;                             // how much taller we made the window
-    const bool open = !pianoOpen;
+    static int added = 0;
     typedKeys = 0; mouseKey = -1;
     updateKeys();
-    RECT w; GetWindowRect(hwnd, &w);
-    pianoOpen = open;
-    if (open) { stopTone(); struck = true; }          // opens ready to play as a piano
-    if (open) ensureAudio();                          // keep sound ready, so the first key is quick
-    if (!IsZoomed(hwnd)) {
-        int top = w.top, height = w.bottom - w.top;
-        if (open) {
-            MONITORINFO mi = {sizeof mi};
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
-            const int want = height + (int)lround(PIANO_H * scale), room = mi.rcWork.bottom - mi.rcWork.top;
-            const int now = max(height, min(want, room));
-            added = now - height;
-            height = now;
-            if (top + height > mi.rcWork.bottom) top = max(mi.rcWork.top, mi.rcWork.bottom - height);
-        } else height -= added;
-        SetWindowPos(hwnd, nullptr, w.left, top, w.right - w.left, height, SWP_NOZORDER | SWP_NOACTIVATE);
-    } else added = 0;
-    layout();
+    pianoOpen = !pianoOpen;
+    if (pianoOpen) {
+        struck = true;                                // opens ready to play as a piano
+        ensureAudio();                                // keep sound ready, so the first key is quick
+    }
+    growWindow(pianoOpen, PIANO_H, false, added);
+}
+static void openFile(const std::wstring* path) {      // nothing given: ask
+    if (path) openPath(*path); else openDialog();
+    if (layers.size() > 1 && !layersOpen) toggleLayers();
 }
 static void act(int id) {
     if (!enabled(id)) return;
+    if (isLayer(id)) {
+        const int k = layerOf(id), part = partOf(id);
+        if (part == ROW) { selectLayer(k); reveal(k); }
+        if (part == POWER) {
+            const Doc before = now();
+            layers[k].on = !layers[k].on;
+            waveChanged();
+            if (pressed != id) rememberDoc(before);
+        }
+        if (part == FEWER || part == MOREREP) {
+            const Doc before = now();
+            layers[k].repeat += part == MOREREP ? 1 : -1;
+            waveChanged();
+            if (pressed != id) rememberDoc(before);   // a held button is one undo step
+        }
+        return;
+    }
+    if (id == B_ADDLAYER) { addLayer(); reveal(active); return; }
+    if (id == B_REMOVELAYER) { removeLayer(); reveal(active); if (allBlank()) stopTone(); return; }
     if (id >= B_DRAW && id <= B_ERASE) tool = id - B_DRAW;
     else if (id >= B_SINE && id <= B_SAW) loadShape(id - B_SINE);
-    else if (id == B_UNDO) step(undoList, redoList);
-    else if (id == B_REDO) step(redoList, undoList);
+    else if (id == B_UNDO) { step(undoList, redoList); reveal(active); }
+    else if (id == B_REDO) { step(redoList, undoList); reveal(active); }
     else if (id == B_DELETE) deleteWave();
     else if (id == B_PLAY) { if (!nudgeToDraw()) startTone(); }
     else if (id == B_STOP) stopTone();
@@ -1003,7 +1349,8 @@ static void act(int id) {
     else if (id == B_SUSDOWN) sustain--;
     else if (id == B_OCTUP) octave++;
     else if (id == B_OCTDOWN) octave--;
-    else if (id == B_OPEN) openDialog();
+    else if (id == B_OPEN) openFile(nullptr);
+    else if (id == B_LAYERS) toggleLayers();
     else if (id == B_SAVE) save(false);
     else if (id == B_SAVEAS) save(true);
     else if (id == B_VRESET) { volume = VOLUME_DEFAULT; pushParams(); }
@@ -1014,11 +1361,18 @@ static void act(int id) {
 static double sampleAt(float x) { return (x - cycle.X) / cycle.Width * WAVE_N; }
 static double heightAt(float y) { return (cycle.Y + cycle.Height / 2 - y) / (cycle.Height / 2); }
 static void dragSlider(float x) { setSlider(pressed, (x - R[pressed].X - 9) / (R[pressed].Width - 18)); }
-static bool repeats(int id) { return id == B_DOWN || id == B_UP || id == B_LESS || id == B_MORE; }
+static bool repeats(int id) { return id == B_DOWN || id == B_UP || id == B_LESS || id == B_MORE || (isLayer(id) && (partOf(id) == FEWER || partOf(id) == MOREREP)); }
+static Doc docStart;                                  // everything as it was when a layer control was pressed
+static void dragLevel(float x) { const RectF t = layerRect(layerOf(pressed), LEVEL); setLevel(layerOf(pressed), (x - t.X - 9) / (t.Width - 18)); }
+static void dragScroll(float y) {
+    const float h = max(24.f, listBox.Height * listBox.Height / (listBox.Height + listExtra()));
+    if (listBox.Height > h) scrollTo((y - listBox.Y - h / 2) / (listBox.Height - h) * listExtra());
+}
 static void endStroke() {
     mouseKey = -1;
     updateKeys();
     if (pressed == PAPER || pressed == B_LESS || pressed == B_MORE) remember(strokeStart);
+    if (isLayer(pressed) && partOf(pressed) != ROW) rememberDoc(docStart);
     pressed = NONE;
 }
 
@@ -1030,7 +1384,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         scale = GetDpiForWindow(h) / 96.f;
         layout();
         return 0;
-    case WM_SIZE: layout(); InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_SIZE: layout(); reveal(active); InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_DPICHANGED: {
         scale = HIWORD(w) / 96.f;
         const RECT* r = (RECT*)l;
@@ -1054,8 +1408,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_SETCURSOR:
         if (LOWORD(l) == HTCLIENT) {
-            const bool edit = hot == PAPER || pressed == PAPER;
-            const bool link = hot == PIANO || (hot > NONE && hot < ID_COUNT && enabled(hot));
+            const bool edit = picked && (hot == PAPER || pressed == PAPER);
+            const bool link = hot == PIANO || (isLayer(hot) && enabled(hot)) || (hot > NONE && hot < ID_COUNT && enabled(hot));
             SetCursor(LoadCursorW(nullptr, edit ? (tool != NUDGE ? IDC_CROSS : pressed != PAPER || nudgeAxis == UNDECIDED ? IDC_SIZEALL : nudgeAxis == HORIZONTAL ? IDC_SIZEWE : IDC_SIZENS) : link ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -1067,18 +1421,31 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         pressed = hit(x, y);
         if ((pressed == S_VOLUME || pressed == S_PITCH) && !enabled(pressed)) pressed = NONE;
         if (pressed && pressed < ID_COUNT) focusId = pressed;
+        if (pressed == PAPER && !picked) {            // nothing to draw on: say so, and show where to choose
+            pressed = NONE;
+            if (!layersOpen) toggleLayers();
+            startBlink();
+        }
+        if (pressed == LAYERBOX) deselect();
         if (pressed == PAPER) {
             strokeStart = wave;
             if (tool == SHARPEN) beginSharpen();
-            lastX = std::clamp(sampleAt(x), 0.0, WAVE_N - 1.0);
+            lastU = alongRepeats(sampleAt(x) * layers[active].repeat);
+            lastX = fmod(lastU, WAVE_N);
             lastY = std::clamp(heightAt(y), -1.0, 1.0);
             if (tool == NUDGE) {
                 nudgeAxis = UNDECIDED;
                 nudgeX = lastX; nudgeY = heightAt(y); nudgeDx = nudgeDy = 0;
                 pressX = x; pressY = y;
-            } else strokeTo(lastX, lastY);
-        } else if (pressed == PIANO) { mouseKey = keyAt(x, y); updateKeys(); }
-        else if (pressed >= S_VOLUME) dragSlider(x);
+            } else strokeTo(lastU, lastY);
+        } else if (isLayer(pressed)) {
+            focusId = pressed;
+            docStart = now();
+            if (partOf(pressed) == LEVEL) dragLevel(x);
+            else { act(pressed); if (repeats(pressed)) SetTimer(h, 1, 400, nullptr); }
+        } else if (pressed == SCROLLER) dragScroll(y);
+        else if (pressed == PIANO) { mouseKey = keyAt(x, y); updateKeys(); }
+        else if (pressed == S_VOLUME || pressed == S_PITCH) dragSlider(x);
         else if (repeats(pressed)) { strokeStart = wave; act(pressed); SetTimer(h, 1, 400, nullptr); }
         InvalidateRect(h, nullptr, FALSE);
         return 0;
@@ -1090,13 +1457,15 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (pressed == PAPER && tool == NUDGE) {
             const float dx = fabsf(x - pressX), dy = fabsf(y - pressY);
             if (nudgeAxis == UNDECIDED && max(dx, dy) >= 5) nudgeAxis = dx > dy ? HORIZONTAL : VERTICAL;
-            nudgeDx = (x - pressX) / cycle.Width * WAVE_N;
+            nudgeDx = (x - pressX) / cycle.Width * WAVE_N * layers[active].repeat;
             nudgeDy = heightAt(y) - nudgeY;
             nudge();
         }
-        else if (pressed == PAPER) strokeTo(sampleAt(x), heightAt(y));
+        else if (pressed == PAPER) strokeTo(sampleAt(x) * layers[active].repeat, heightAt(y));
+        else if (isLayer(pressed)) { if (partOf(pressed) == LEVEL) dragLevel(x); }
+        else if (pressed == SCROLLER) dragScroll(y);
         else if (pressed == PIANO) { mouseKey = keyAt(x, y); updateKeys(); }   // slide along the keys
-        else if (pressed >= S_VOLUME) dragSlider(x);
+        else if (pressed == S_VOLUME || pressed == S_PITCH) dragSlider(x);
         if (pressed) SendMessageW(h, WM_SETCURSOR, (WPARAM)h, HTCLIENT);
         if (pressed || hot != was || hot == PAPER) InvalidateRect(h, nullptr, FALSE);
         return 0;
@@ -1125,7 +1494,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CAPTURECHANGED: endStroke(); InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_MOUSEWHEEL:
-        if (hot == S_VOLUME || hot == S_PITCH) { if (enabled(hot)) bump(hot, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); }
+        if (listBox.Contains(mouseX, mouseY) && pressed != PAPER) { scrollTo(listScroll - GET_WHEEL_DELTA_WPARAM(w) / 120.f * ROW_STEP); hot = hit(mouseX, mouseY); }
+        else if (hot == S_VOLUME || hot == S_PITCH) { if (enabled(hot)) bump(hot, GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1); }
         else if (hot == PAPER || pressed == PAPER) {
             resizeBrush(GET_WHEEL_DELTA_WPARAM(w) / 120.0);
             if (pressed == PAPER && tool == NUDGE) nudge();
@@ -1159,12 +1529,18 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (ctrl && w == 'S') act(shift ? B_SAVEAS : B_SAVE);
         else if (w == VK_TAB) {
             showFocus = true;
-            const int n = ID_COUNT - 1;
-            do focusId = shift ? (focusId <= 1 ? n : focusId - 1) : focusId % n + 1; while (!enabled(focusId));
+            std::vector<int> order;
+            for (int i = 1; i < ID_COUNT; i++) if (enabled(i)) order.push_back(i);
+            for (int i = 0; i < PARTS * (int)layers.size(); i++) if (enabled(LAYER0 + i)) order.push_back(LAYER0 + i);
+            const int n = (int)order.size(), at = (int)(std::find(order.begin(), order.end(), focusId) - order.begin());
+            focusId = at == n ? order[shift ? n - 1 : 0] : order[(at + (shift ? n - 1 : 1)) % n];
+            if (isLayer(focusId)) reveal(layerOf(focusId));
         }
-        else if (w == VK_RETURN) { if (!again && focusId && focusId < S_VOLUME) act(focusId); }
-        else if ((w == VK_LEFT || w == VK_DOWN) && focusId >= S_VOLUME && enabled(focusId)) bump(focusId, -1);
-        else if ((w == VK_RIGHT || w == VK_UP) && focusId >= S_VOLUME && enabled(focusId)) bump(focusId, 1);
+        else if (w == VK_RETURN) { if (!again && focusId && (focusId < S_VOLUME || (isLayer(focusId) && partOf(focusId) != LEVEL))) act(focusId); }
+        else if (w == VK_ESCAPE) deselect();
+        else if (layersOpen && (w == VK_PRIOR || w == VK_NEXT)) { selectLayer(active + (w == VK_NEXT ? 1 : -1)); reveal(active); }
+        else if ((w == VK_LEFT || w == VK_DOWN) && (focusId == S_VOLUME || focusId == S_PITCH || (isLayer(focusId) && partOf(focusId) == LEVEL)) && enabled(focusId)) bump(focusId, -1);
+        else if ((w == VK_RIGHT || w == VK_UP) && (focusId == S_VOLUME || focusId == S_PITCH || (isLayer(focusId) && partOf(focusId) == LEVEL)) && enabled(focusId)) bump(focusId, 1);
         else return 0;
         InvalidateRect(h, nullptr, FALSE);
         return 0;
@@ -1199,15 +1575,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
     const UINT d = GetDpiForSystem();
-    RECT r = {0, 0, MulDiv(1040, d, 96), MulDiv(650, d, 96)};
+    RECT r = {0, 0, MulDiv(1000, d, 96), MulDiv(700, d, 96)};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, d);
+    RECT room; SystemParametersInfoW(SPI_GETWORKAREA, 0, &room, 0);
+    r.right = min(r.right, r.left + room.right - room.left);
+    r.bottom = min(r.bottom, r.top + room.bottom - room.top);
     HWND h = CreateWindowExW(0, L"WaveSketch", L"WaveSketch", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     loadTheme();
     ShowWindow(h, show);
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc > 1) openPath(argv[1]);      // "Open with" from File Explorer
+        if (argc > 1) { const std::wstring p = argv[1]; openFile(&p); }   // "Open with" from File Explorer
         LocalFree(argv);
     }
     MSG msg;
