@@ -82,6 +82,52 @@ struct WaveBank {
     }
 };
 
+// How layers are combined.
+enum MixMode { ADD, MULTIPLY, BEND };
+struct Part { const float* w; double level; int repeat; };
+
+inline double readWave(const float* w, double cycles) {
+    const double p = (cycles - std::floor(cycles)) * WAVE_N;
+    const int i = (int)p;
+    const float a = w[i & (WAVE_N - 1)], b = w[(i + 1) & (WAVE_N - 1)];
+    return a + (b - a) * (p - i);
+}
+// The combined wave at one moment, 0..1 through the cycle. Outside ADD, the first part is
+// the sound and the rest change it: MULTIPLY by its volume, BEND by its timing (FM).
+inline double combineAt(const std::vector<Part>& parts, MixMode mode, double t) {
+    if (parts.empty()) return 0;
+    const Part& base = parts[0];
+    double sum = 0, volume = 1, shift = 0;
+    for (size_t k = 0; k < parts.size(); k++) {
+        const Part& p = parts[k];
+        if (mode != ADD && k == 0) continue;
+        const double v = readWave(p.w, t * p.repeat);
+        sum += p.level * v;
+        volume *= 1 - p.level + p.level * v;
+        shift += 0.75 * p.level * v;          // up to three quarters of a cycle each way
+    }
+    if (mode == ADD) return sum;
+    return base.level * readWave(base.w, t * base.repeat + (mode == BEND ? shift : 0)) * (mode == MULTIPLY ? volume : 1);
+}
+// Harmonics of the combined wave. MULTIPLY and BEND create new, higher ones, so they are
+// worked out on a grid 8 times finer, which keeps those from folding back as false tones.
+inline Spectrum combine(const std::vector<Part>& parts, MixMode mode) {
+    Spectrum mix(WAVE_N);
+    if (mode == ADD || parts.size() < 2) {
+        for (const Part& p : parts) WaveBank::mixIn(mix, p.w, p.level, p.repeat);
+        return mix;
+    }
+    const int FINE = WAVE_N * 8;
+    Spectrum f(FINE);
+    for (int i = 0; i < FINE; i++) f[i] = combineAt(parts, mode, (double)i / FINE);
+    fft(f, false);
+    for (int h = 1; h < WAVE_N / 2; h++) {
+        mix[h] = f[h] / 8.0;
+        mix[WAVE_N - h] = f[FINE - h] / 8.0;
+    }
+    return mix;
+}
+
 struct Synth {
     typedef std::shared_ptr<const WaveBank> Bank;
     int rate = 48000;
